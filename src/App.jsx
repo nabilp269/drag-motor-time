@@ -8,18 +8,23 @@ export default function App() {
   const [currentDist, setCurrentDist] = useState(0);
   const [speedKmh, setSpeedKmh] = useState(0);
   const [topSpeedKmh, setTopSpeedKmh] = useState(0);
-  const [gpsReady, setGpsReady] = useState(false);
+  const [gpsAccuracy, setGpsAccuracy] = useState(null);
   const [splits, setSplits] = useState({ sixtyFt: null, hundredM: null });
   const [history, setHistory] = useState([]);
   const [sensitivity, setSensitivity] = useState(2.2);
 
   const statusRef = useRef(status);
+  const latestGpsRef = useRef(null);
   const startPosRef = useRef(null);
+  const fusedDistRef = useRef(0);
+  const currentSpeedMsRef = useRef(0);
   const lastDistRef = useRef(0);
   const lastTimeMsRef = useRef(0);
   const startTimePerfRef = useRef(0);
   const timerIntervalRef = useRef(null);
+  const fusionIntervalRef = useRef(null);
   const simIntervalRef = useRef(null);
+  const wakeLockRef = useRef(null);
   const targetMetersRef = useRef(selectedDist.meters);
   const splitsRef = useRef({ sixtyFt: null, hundredM: null });
   const topSpeedRef = useRef(0);
@@ -27,26 +32,38 @@ export default function App() {
   useEffect(() => { statusRef.current = status; }, [status]);
   useEffect(() => { targetMetersRef.current = selectedDist.meters; }, [selectedDist]);
 
+  // 1. Pantau GPS + Filter Akurasi Sinyal
   useEffect(() => {
     if (!('geolocation' in navigator)) return;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        setGpsReady(true);
-        const speed = pos.coords.speed ? pos.coords.speed * 3.6 : 0;
-        setSpeedKmh(speed);
+        const acc = Math.round(pos.coords.accuracy);
+        setGpsAccuracy(acc);
+
+        // Tolak titik GPS jika akurasi buruk (> 15 meter) agar jarak tidak melompat
+        if (acc > 15) return;
+
+        latestGpsRef.current = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+        const rawSpeedMs = pos.coords.speed && pos.coords.speed > 0 ? pos.coords.speed : 0;
+        currentSpeedMsRef.current = rawSpeedMs;
+
+        const kmh = rawSpeedMs * 3.6;
+        setSpeedKmh(kmh);
+
         if (statusRef.current === 'ARMED') {
-          startPosRef.current = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+          startPosRef.current = latestGpsRef.current;
         } else if (statusRef.current === 'RUNNING' && startPosRef.current) {
-          if (speed > topSpeedRef.current) {
-            topSpeedRef.current = speed;
-            setTopSpeedKmh(speed);
+          if (kmh > topSpeedRef.current) {
+            topSpeedRef.current = kmh;
+            setTopSpeedKmh(kmh);
           }
-          const nowMs = performance.now() - startTimePerfRef.current;
-          const dist = getDistanceMeters(
+          const gpsDist = getDistanceMeters(
             startPosRef.current.lat, startPosRef.current.lon,
             pos.coords.latitude, pos.coords.longitude
           );
-          processDistanceUpdate(dist, nowMs);
+          // Koreksi jarak fusion dengan posisi GPS asli (80% GPS + 20% prediksi)
+          fusedDistRef.current = gpsDist * 0.8 + fusedDistRef.current * 0.2;
+          processDistanceUpdate(fusedDistRef.current, performance.now() - startTimePerfRef.current);
         }
       },
       (err) => console.warn('GPS standby:', err.message),
@@ -55,6 +72,7 @@ export default function App() {
     return () => navigator.geolocation.clearWatch(watchId);
   }, []);
 
+  // 2. Sensor Akselerometer untuk Auto-Start Instan
   useEffect(() => {
     const handleMotion = (event) => {
       if (statusRef.current !== 'ARMED' || !event.acceleration) return;
@@ -65,6 +83,14 @@ export default function App() {
     window.addEventListener('devicemotion', handleMotion);
     return () => window.removeEventListener('devicemotion', handleMotion);
   }, [sensitivity]);
+
+  const requestWakeLock = async () => {
+    try {
+      if ('wakeLock' in navigator) {
+        wakeLockRef.current = await navigator.wakeLock.request('screen');
+      }
+    } catch (e) { console.warn('WakeLock:', e); }
+  };
 
   const processDistanceUpdate = (dist, nowMs) => {
     const nowSec = nowMs / 1000;
@@ -95,20 +121,33 @@ export default function App() {
     if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
       try { await DeviceMotionEvent.requestPermission(); } catch (e) { console.error(e); }
     }
+    await requestWakeLock();
     resetMetrics();
+    if (latestGpsRef.current) startPosRef.current = latestGpsRef.current;
     setStatus('ARMED');
   };
 
   const startRace = () => {
     startTimePerfRef.current = performance.now();
     setStatus('RUNNING');
+
     timerIntervalRef.current = setInterval(() => {
       setElapsedTime((performance.now() - startTimePerfRef.current) / 1000);
     }, 20);
+
+    // Dead Reckoning: Isi jeda update GPS 1 detik dengan prediksi kecepatan tiap 50ms
+    fusionIntervalRef.current = setInterval(() => {
+      if (statusRef.current !== 'RUNNING') return;
+      if (currentSpeedMsRef.current > 0.5) {
+        fusedDistRef.current += currentSpeedMsRef.current * 0.05;
+        processDistanceUpdate(fusedDistRef.current, performance.now() - startTimePerfRef.current);
+      }
+    }, 50);
   };
 
   const finishRace = (finalTime) => {
     clearInterval(timerIntervalRef.current);
+    clearInterval(fusionIntervalRef.current);
     clearInterval(simIntervalRef.current);
     setStatus('FINISHED');
     setElapsedTime(finalTime);
@@ -124,11 +163,13 @@ export default function App() {
 
   const resetMetrics = () => {
     clearInterval(timerIntervalRef.current);
+    clearInterval(fusionIntervalRef.current);
     clearInterval(simIntervalRef.current);
     setElapsedTime(0);
     setCurrentDist(0);
     setSpeedKmh(0);
     setTopSpeedKmh(0);
+    fusedDistRef.current = 0;
     topSpeedRef.current = 0;
     lastDistRef.current = 0;
     lastTimeMsRef.current = 0;
@@ -144,6 +185,7 @@ export default function App() {
   const runSimulation = () => {
     resetMetrics();
     startRace();
+    clearInterval(fusionIntervalRef.current);
     let simDist = 0;
     let simSpeedMs = 0;
     simIntervalRef.current = setInterval(() => {
@@ -159,6 +201,12 @@ export default function App() {
     }, 50);
   };
 
+  const gpsBadge = gpsAccuracy === null
+    ? { bg: '#ca8a04', text: 'GPS STANDBY' }
+    : gpsAccuracy <= 10
+    ? { bg: '#16a34a', text: `GPS KUAT (±${gpsAccuracy}m)` }
+    : { bg: '#ea580c', text: `GPS LEMAH (±${gpsAccuracy}m)` };
+
   const badge = status === 'ARMED'
     ? { color: '#fbbf24', text: 'SIAP! MAJU UNTUK START...' }
     : status === 'RUNNING'
@@ -170,15 +218,12 @@ export default function App() {
   return (
     <div style={styles.container}>
       <header style={styles.header}>
-        <div style={styles.brand}>
-          <img src="/logo-dm.svg" alt="Logo drag-meter" style={styles.logo} />
-          <div>
-            <h1 style={styles.title}>drag-meter</h1>
-          <span style={styles.subTitle}>GPS + Launch Sensor</span>
-          </div>
+        <div>
+          <h1 style={styles.title}>DIY DRAG METER</h1>
+          <span style={styles.subTitle}>Sensor Fusion + Filter GPS</span>
         </div>
-        <span style={{ ...styles.gpsDot, backgroundColor: gpsReady ? '#16a34a' : '#ca8a04' }}>
-          {gpsReady ? 'GPS AKTIF' : 'STANDBY (LOKAL)'}
+        <span style={{ ...styles.gpsDot, backgroundColor: gpsBadge.bg }}>
+          {gpsBadge.text}
         </span>
       </header>
 
@@ -225,55 +270,79 @@ export default function App() {
             <span style={styles.metricValue}>{Math.round(topSpeedKmh)} km/j</span>
           </div>
         </div>
+        
         <div style={styles.splitRow}>
-          <span>60 FT: <b>{splits.sixtyFt ? `${splits.sixtyFt}s` : '-'}</b></span>
-          <span>100 M: <b>{splits.hundredM ? `${splits.hundredM}s` : '-'}</b></span>
+          <div style={styles.metricItem}>
+            <span style={styles.metricLabel}>60 FT</span>
+            <span style={styles.metricValue}>{splits.sixtyFt || '-'}</span>
+          </div>
+          <div style={styles.metricItem}>
+            <span style={styles.metricLabel}>100 M</span>
+            <span style={styles.metricValue}>{splits.hundredM || '-'}</span>
+          </div>
         </div>
       </div>
 
-      <div style={styles.sliderBox}>
-        <div style={styles.sliderHeader}>
-          <span>Sensitivitas Start (Getaran Mesin)</span>
-          <span>{sensitivity.toFixed(1)} m/s²</span>
-        </div>
-        <input
-          type="range"
-          min="1.0"
-          max="5.0"
-          step="0.2"
-          value={sensitivity}
-          onChange={(e) => setSensitivity(parseFloat(e.target.value))}
-          style={styles.sliderInput}
-        />
-      </div>
-
-      <div style={styles.controlGroup}>
-        <button
-          onClick={status === 'IDLE' ? armSystem : resetSystem}
-          style={{ ...styles.mainBtn, backgroundColor: status === 'IDLE' ? '#16a34a' : '#dc2626' }}
-        >
-          {status === 'IDLE' ? 'KLIK SIAP (ARM)' : 'RESET'}
-        </button>
-
+      <div style={{ display: 'flex', justifyContent: 'center', gap: '12px', marginTop: '16px' }}>
         {status === 'IDLE' && (
-          <button onClick={runSimulation} style={styles.simBtn}>
-            TES SIMULASI MOTOR JALAN (DEMO)
+          <button onClick={armSystem} style={{ ...styles.chip, backgroundColor: '#fbbf24', borderColor: '#fbbf24' }}>
+            SIAPKAN
+          </button>
+        )}
+        {status === 'ARMED' && (
+          <button onClick={resetSystem} style={{ ...styles.chip, backgroundColor: '#ef4444', borderColor: '#ef4444' }}>
+            BATALKAN
+          </button>
+        )}
+        {status === 'RUNNING' && (
+          <button onClick={resetSystem} style={{ ...styles.chip, backgroundColor: '#ef4444', borderColor: '#ef4444' }}>
+            RESET
+          </button>
+        )}
+        {status === 'FINISHED' && (
+          <button onClick={resetSystem} style={{ ...styles.chip, backgroundColor: '#fbbf24', borderColor: '#fbbf24' }}>
+            ULANGI
           </button>
         )}
       </div>
 
-      {history.length > 0 && (
-        <div style={styles.historyBox}>
-          <div style={styles.historyTitle}>RIWAYAT RUN TERAKHIR</div>
-          {history.map((item, idx) => (
-            <div key={item.id} style={styles.historyItem}>
-              <span>#{history.length - idx} ({item.distance})</span>
-              <span>60ft: {item.sixtyFt}s</span>
-              <span style={styles.historyHighlight}>{item.time}s ({item.topSpeed} km/j)</span>
-            </div>
-          ))}
-        </div>
-      )}
+      <div style={{ marginTop: '20px', textAlign: 'center' }}>
+        <button onClick={runSimulation} style={{ ...styles.chip, backgroundColor: '#3b82f6', borderColor: '#3b82f6' }}>
+          SIMULASI
+        </button>
+      </div>
+
+      <div style={{ marginTop: '30px', textAlign: 'center' }}>
+        <h2 style={{ fontSize: '16px', marginBottom: '10px' }}>HISTORY</h2>
+        {history.length === 0 ? (
+          <div style={{ color: '#9ca3af' }}>Belum ada catatan.</div>
+        ) : (
+          <table style={{ width: '100%', borderCollapse: 'collapse', color: '#fff' }}>
+            <thead>
+              <tr>
+                <th style={{ borderBottom: '1px solid #404040', padding: '8px' }}>Waktu</th>
+                <th style={{ borderBottom: '1px solid #404040', padding: '8px' }}>Jarak</th>
+                <th style={{ borderBottom: '1px solid #404040', padding: '8px' }}>Top Speed</th>
+                <th style={{ borderBottom: '1px solid #404040', padding: '8px' }}>60 FT</th>
+              </tr>
+            </thead>
+            <tbody>
+              {history.map((item) => (
+                <tr key={item.id}>
+                  <td style={{ borderBottom: '1px solid #404040', padding: '8px' }}>{item.time}</td>
+                  <td style={{ borderBottom: '1px solid #404040', padding: '8px' }}>{item.distance}</td>
+                  <td style={{ borderBottom: '1px solid #404040', padding: '8px' }}>{item.topSpeed} km/j</td>
+                  <td style={{ borderBottom: '1px solid #404040', padding: '8px' }}>{item.sixtyFt}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+
+      <div style={{ marginTop: '30px', textAlign: 'center', fontSize: '12px', color: '#9ca3af' }}>
+        DIY Drag Meter - Sensor Fusion + Filter GPS | By OpenAI ChatGPT
+      </div>
     </div>
   );
 }

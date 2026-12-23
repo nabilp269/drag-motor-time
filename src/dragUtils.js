@@ -39,8 +39,6 @@ export const styles = {
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  brand: { display: 'flex', alignItems: 'center', gap: '10px' },
-  logo: { width: '42px', height: '42px', flexShrink: 0 },
   title: { fontSize: '20px', fontWeight: '900', margin: 0 },
   subTitle: { fontSize: '11px', color: '#9ca3af' },
   gpsDot: {
