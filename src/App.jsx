@@ -218,9 +218,12 @@ export default function App() {
   return (
     <div style={styles.container}>
       <header style={styles.header}>
-        <div>
-          <h1 style={styles.title}>DIY DRAG METER</h1>
-          <span style={styles.subTitle}>Sensor Fusion + Filter GPS</span>
+        <div style={styles.brand}>
+          <img src="/dm-logo.svg" alt="DM" style={styles.logo} />
+          <div>
+            <h1 style={styles.title}>drag-meter</h1>
+            <span style={styles.subTitle}>Sensor Fusion + Filter GPS</span>
+          </div>
         </div>
         <span style={{ ...styles.gpsDot, backgroundColor: gpsBadge.bg }}>
           {gpsBadge.text}
@@ -341,7 +344,7 @@ export default function App() {
       </div>
 
       <div style={{ marginTop: '30px', textAlign: 'center', fontSize: '12px', color: '#9ca3af' }}>
-        DIY Drag Meter - Sensor Fusion + Filter GPS | By OpenAI ChatGPT
+        drag-meter - Sensor Fusion + Filter GPS | By OpenAI ChatGPT
       </div>
     </div>
   );
